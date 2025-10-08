@@ -1,0 +1,6 @@
+.env
+venv/
+__pycache__/
+*.pyc
+estudiantes.db
+chroma_db_tutor/
