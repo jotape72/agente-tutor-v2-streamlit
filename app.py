@@ -12,6 +12,10 @@ from langchain_community.document_loaders import PyPDFLoader
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
 
+# --- NUEVAS IMPORTACIONES PARA MULTI-QUERY RETRIEVER ---
+from langchain.retrievers.multi_query import MultiQueryRetriever
+import logging
+
 # --- 1. CONFIGURACIÓN INICIAL Y CARGA DE API KEY ---
 load_dotenv()
 st.set_page_config(page_title="Tutor Personalizado", page_icon="🤖")
@@ -47,11 +51,15 @@ def cargar_y_procesar_pdf():
     loader = PyPDFLoader(pdf_path)
     documentos = loader.load()
     
-    # --- CAMBIO 1: Ajuste de chunk_size y chunk_overlap ---
-    # Se ha modificado el tamaño de los fragmentos de texto y su solapamiento
-    # para optimizar la recuperación de información.
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=700, chunk_overlap=140) 
-    fragmentos = text_splitter.split_documents(documentos)
+    documentos_unicos_por_contenido = {}
+    for doc in documentos:
+        documentos_unicos_por_contenido[doc.page_content] = doc
+    
+    documentos_sin_duplicados = list(documentos_unicos_por_contenido.values())
+
+    text_splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=100) 
+    
+    fragmentos = text_splitter.split_documents(documentos_sin_duplicados)
 
     embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
 
@@ -60,14 +68,37 @@ def cargar_y_procesar_pdf():
 
 vector_store = cargar_y_procesar_pdf()
 
-# Configuramos el LLM con el nombre de modelo verificado de tu lista
-# La librería Langchain espera el nombre sin el prefijo "models/"
+# Configuramos el LLM
 llm = ChatGoogleGenerativeAI(
     model="gemini-pro-latest",
     temperature=0.7,
     convert_system_message_to_human=True,
     google_api_key=os.getenv("GOOGLE_API_KEY")
 )
+
+# --- SECCIÓN MEJORADA: CONFIGURACIÓN DEL RETRIEVER (MULTI-QUERY + MMR) ---
+# (Opcional) Configura el logging para ver las preguntas generadas en la terminal
+logging.basicConfig()
+logging.getLogger("langchain.retrievers.multi_query").setLevel(logging.INFO)
+
+# 1. Crea el retriever base, ahora configurado para usar Maximal Marginal Relevance (MMR).
+#    MMR busca un conjunto de resultados DIVERSOS para evitar la redundancia.
+base_retriever = vector_store.as_retriever(
+    search_type="mmr",
+    search_kwargs={'k': 6, 'fetch_k': 25}
+)
+# Explicación de search_kwargs:
+# 'k': 6 -> El número final de documentos DIVERSOS que queremos por cada pregunta generada.
+# 'fetch_k': 25 -> Para encontrar esos 6 documentos, primero buscará los 25 más relevantes
+#                  y luego seleccionará los más diversos de entre ellos.
+
+# 2. Configura el MultiQueryRetriever (esto no cambia).
+#    Seguirá usando el LLM para generar preguntas, pero ahora cada búsqueda usará MMR.
+retriever = MultiQueryRetriever.from_llm(
+    retriever=base_retriever, llm=llm
+)
+# --- FIN DE LA SECCIÓN MEJORADA ---
+
 
 # --- 4. INTERFAZ GRÁFICA CON STREAMLIT ---
 
@@ -108,11 +139,31 @@ if st.session_state.nombre_estudiante:
             st.markdown(prompt)
 
         with st.chat_message("assistant"):
-            with st.spinner("Buscando en el material y pensando..."):
-                # --- CAMBIO 2: Ajuste del valor de k para la búsqueda de similitud ---
-                # Ahora se recuperarán 4 documentos más relevantes en lugar de 3.
-                documentos_relevantes = vector_store.similarity_search(prompt, k=4)
-                contexto_documento = "\n".join([doc.page_content for doc in documentos_relevantes])
+            with st.spinner("Generando preguntas, buscando documentos diversos y pensando..."):
+                
+                # Invocamos al retriever combinado (Multi-Query + MMR)
+                documentos_relevantes = retriever.invoke(prompt)
+                
+                # La lógica de desduplicación sigue siendo una buena capa de seguridad final
+                seen_content = set()
+                documentos_unicos = []
+                for doc in documentos_relevantes:
+                    if doc.page_content not in seen_content:
+                        documentos_unicos.append(doc)
+                        seen_content.add(doc.page_content)
+                
+                documentos_a_procesar = documentos_unicos
+
+                # El código de depuración sigue siendo útil para ver el resultado final
+                st.subheader("🔍 Documentos Recuperados (Solo para depuración):")
+                st.write(f"Se recuperaron {len(documentos_relevantes)} documentos en total (de todas las preguntas), de los cuales {len(documentos_unicos)} son únicos.")
+                for i, doc in enumerate(documentos_a_procesar):
+                    st.write(f"**Documento {i+1} (Fuente: {doc.metadata.get('source', 'N/A')}, Página: {doc.metadata.get('page', 'N/A')}):**")
+                    st.markdown(f"```\n{doc.page_content[:500]}...\n```")
+                    st.markdown("---")
+                st.subheader("--- Fin Depuración ---")
+
+                contexto_documento = "\n".join([doc.page_content for doc in documentos_a_procesar])
                 
                 c.execute("SELECT pregunta, respuesta FROM interacciones WHERE estudiante_id = ? ORDER BY id DESC LIMIT 3", (estudiante_id,))
                 historial = c.fetchall()
