@@ -103,7 +103,7 @@ retriever = MultiQueryRetriever.from_llm(
 # --- 4. INTERFAZ GRÁFICA CON STREAMLIT ---
 
 st.title("🤖 Tutor Personalizado de tu Curso")
-st.caption("Este agente responderá preguntas basándose en el material del curso y aprenderá de tus interacciones.")
+st.caption("Este agente responde preguntas basándose en un libro de texto sobre Gestión de la Cadena de Suministro. Puedes consultar sobre temas clave como estrategias, gestión de inventarios, pronósticos de la demanda, logística o aprovisionamiento. ¡Pon a prueba su conocimiento!.")
 
 if "nombre_estudiante" not in st.session_state:
     st.session_state.nombre_estudiante = ""
