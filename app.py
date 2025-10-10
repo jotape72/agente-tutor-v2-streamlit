@@ -1,9 +1,12 @@
-# --- CÓDIGO FINAL CORREGIDO CON EL MODELO VERIFICADO Y AJUSTES DE RAG ---
+# --- CÓDIGO VERSIÓN 2 (FINAL): BÚSQUEDA AVANZADA CON ANÁLISIS INTEGRADO PARA TESTERS ---
 
 import streamlit as st
 import sqlite3
 import os
 from dotenv import load_dotenv
+import pandas as pd
+import chromadb
+
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_community.vectorstores import Chroma
 from langchain_core.prompts import PromptTemplate
@@ -11,14 +14,12 @@ from langchain.chains import LLMChain
 from langchain_community.document_loaders import PyPDFLoader
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
-
-# --- NUEVAS IMPORTACIONES PARA MULTI-QUERY RETRIEVER ---
 from langchain.retrievers.multi_query import MultiQueryRetriever
 import logging
 
 # --- 1. CONFIGURACIÓN INICIAL Y CARGA DE API KEY ---
 load_dotenv()
-st.set_page_config(page_title="Tutor Personalizado", page_icon="🤖")
+st.set_page_config(page_title="Tutor Personalizado v2", page_icon="🤖")
 
 # --- 2. BASE DE DATOS PARA PERSONALIZACIÓN ---
 conn = sqlite3.connect('estudiantes.db', check_same_thread=False)
@@ -58,11 +59,9 @@ def cargar_y_procesar_pdf():
     documentos_sin_duplicados = list(documentos_unicos_por_contenido.values())
 
     text_splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=100) 
-    
     fragmentos = text_splitter.split_documents(documentos_sin_duplicados)
 
     embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
-
     vectorstore = Chroma.from_documents(fragmentos, embeddings, persist_directory="./chroma_db_tutor")
     return vectorstore
 
@@ -76,34 +75,57 @@ llm = ChatGoogleGenerativeAI(
     google_api_key=os.getenv("GOOGLE_API_KEY")
 )
 
-# --- SECCIÓN MEJORADA: CONFIGURACIÓN DEL RETRIEVER (MULTI-QUERY + MMR) ---
-# (Opcional) Configura el logging para ver las preguntas generadas en la terminal
+# Configuración del Retriever (Multi-Query + MMR)
 logging.basicConfig()
 logging.getLogger("langchain.retrievers.multi_query").setLevel(logging.INFO)
 
-# 1. Crea el retriever base, ahora configurado para usar Maximal Marginal Relevance (MMR).
-#    MMR busca un conjunto de resultados DIVERSOS para evitar la redundancia.
 base_retriever = vector_store.as_retriever(
     search_type="mmr",
     search_kwargs={'k': 6, 'fetch_k': 25}
 )
-# Explicación de search_kwargs:
-# 'k': 6 -> El número final de documentos DIVERSOS que queremos por cada pregunta generada.
-# 'fetch_k': 25 -> Para encontrar esos 6 documentos, primero buscará los 25 más relevantes
-#                  y luego seleccionará los más diversos de entre ellos.
-
-# 2. Configura el MultiQueryRetriever (esto no cambia).
-#    Seguirá usando el LLM para generar preguntas, pero ahora cada búsqueda usará MMR.
 retriever = MultiQueryRetriever.from_llm(
     retriever=base_retriever, llm=llm
 )
-# --- FIN DE LA SECCIÓN MEJORADA ---
 
+# --- NUEVA SECCIÓN: FUNCIÓN DE ANÁLISIS PARA LA INTERFAZ ---
+def mostrar_datos_de_analisis():
+    with st.sidebar.expander("🔬 Análisis de Bases de Datos (para Testers)", expanded=False):
+        st.markdown("### 🕵️ Base de Datos de Estudiantes")
+        try:
+            # Usamos una nueva conexión para evitar conflictos de hilos con la principal
+            conn_debug = sqlite3.connect('estudiantes.db', check_same_thread=False)
+            df_interacciones = pd.read_sql_query("SELECT * FROM interacciones ORDER BY id DESC LIMIT 20", conn_debug)
+            st.write("Últimas 20 interacciones:")
+            st.dataframe(df_interacciones)
+            conn_debug.close()
+        except Exception as e:
+            st.warning(f"No se pudo leer la base de datos de estudiantes: {e}")
+
+        st.markdown("### 📚 Base de Datos Vectorial (ChromaDB)")
+        try:
+            client = chromadb.PersistentClient(path="./chroma_db_tutor")
+            collection = client.get_collection("langchain")
+            
+            st.write(f"Total de fragmentos en DB: {collection.count()}")
+            
+            # Permitir al tester elegir cuántos fragmentos ver
+            num_fragmentos = st.slider("Número de fragmentos a visualizar:", 1, 20, 5)
+            data = collection.get(limit=num_fragmentos)
+            
+            st.write(f"Muestra de {num_fragmentos} fragmentos:")
+            for i, doc_content in enumerate(data['documents']):
+                st.text_area(f"Fragmento {i+1}", doc_content, height=150, key=f"chroma_doc_{i}")
+        except Exception as e:
+            st.warning(f"No se pudo leer la base de datos vectorial: {e}")
 
 # --- 4. INTERFAZ GRÁFICA CON STREAMLIT ---
 
-st.title("🤖 Tutor Personalizado de tu Curso")
-st.caption("Este agente responde preguntas basándose en un libro de texto sobre Gestión de la Cadena de Suministro. Puedes consultar sobre temas clave como estrategias, gestión de inventarios, pronósticos de la demanda, logística o aprovisionamiento. ¡Pon a prueba su conocimiento!.")
+st.title("🤖 Tutor Personalizado v2")
+st.caption(
+    "¡Bienvenido a esta prueba! He estudiado a fondo un libro sobre **Gestión de la Cadena de Suministro**. "
+    "Puedes preguntarme desde conceptos básicos hasta escenarios más complejos. "
+    "Por ejemplo, intenta con preguntas como: *'¿Cuál es la diferencia entre el inventario de ciclo y el de seguridad?'* o *'Explícame en qué consiste el ajuste estratégico'*."
+)
 
 if "nombre_estudiante" not in st.session_state:
     st.session_state.nombre_estudiante = ""
@@ -116,6 +138,9 @@ if nombre_estudiante_input:
 if st.session_state.nombre_estudiante:
     nombre_estudiante = st.session_state.nombre_estudiante
     st.success(f"¡Hola, {nombre_estudiante}! Listo para ayudarte.")
+
+    # --- LLAMADA A LA FUNCIÓN DE ANÁLISIS ---
+    mostrar_datos_de_analisis()
 
     c.execute("SELECT id FROM estudiantes WHERE nombre = ?", (nombre_estudiante,))
     resultado = c.fetchone()
@@ -141,10 +166,8 @@ if st.session_state.nombre_estudiante:
         with st.chat_message("assistant"):
             with st.spinner("Generando preguntas, buscando documentos diversos y pensando..."):
                 
-                # Invocamos al retriever combinado (Multi-Query + MMR)
                 documentos_relevantes = retriever.invoke(prompt)
                 
-                # La lógica de desduplicación sigue siendo una buena capa de seguridad final
                 seen_content = set()
                 documentos_unicos = []
                 for doc in documentos_relevantes:
@@ -153,15 +176,6 @@ if st.session_state.nombre_estudiante:
                         seen_content.add(doc.page_content)
                 
                 documentos_a_procesar = documentos_unicos
-
-                # El código de depuración sigue siendo útil para ver el resultado final
-                st.subheader("🔍 Documentos Recuperados (Solo para depuración):")
-                st.write(f"Se recuperaron {len(documentos_relevantes)} documentos en total (de todas las preguntas), de los cuales {len(documentos_unicos)} son únicos.")
-                for i, doc in enumerate(documentos_a_procesar):
-                    st.write(f"**Documento {i+1} (Fuente: {doc.metadata.get('source', 'N/A')}, Página: {doc.metadata.get('page', 'N/A')}):**")
-                    st.markdown(f"```\n{doc.page_content[:500]}...\n```")
-                    st.markdown("---")
-                st.subheader("--- Fin Depuración ---")
 
                 contexto_documento = "\n".join([doc.page_content for doc in documentos_a_procesar])
                 
